@@ -31,6 +31,28 @@ class CodecTest(unittest.TestCase):
                     pass  # dependent frames are possible, but never all of them
             self.assertEqual(self.codec.decode(frames, self.stamp, needed), data)
 
+    def test_many_needed_frames(self):
+        # over 16 frames each one merges only a part of the data, and exactly `needed` of them
+        # are dependent now and then: two more are enough
+        for needed in (17, 50, 100, 128):
+            for size in (0, 1, 1000, 20000):
+                data = os.urandom(size)
+                frames = self.codec.encode(data, self.stamp, needed, needed + 2)
+                self.assertEqual(self.codec.decode(frames, self.stamp, needed), data)
+                with self.assertRaises(NotEnoughShares):
+                    self.codec.decode(frames[:needed - 1], self.stamp, needed)
+
+    def test_groups_of_frames(self):
+        # 51 frames in each of 3 places: any 2 places have the 100 needed, one does not
+        data = os.urandom(3000)
+        frames = self.codec.encode(data, self.stamp, 100, 153)
+        places = [frames[i:i + 51] for i in range(0, 153, 51)]
+        for one, other in combinations(places, 2):
+            self.assertEqual(self.codec.decode(one + other, self.stamp, 100), data)
+        for place in places:
+            with self.assertRaises(NotEnoughShares):
+                self.codec.decode(place, self.stamp, 100)
+
     def test_sizes(self):
         for size in [0, 1, 3, 4, 5, 11, 12, 13, 4096]:
             data = os.urandom(size)
@@ -74,7 +96,7 @@ class CodecTest(unittest.TestCase):
         with self.assertRaises(CodecError):
             self.codec.encode(b'x', self.stamp, 3, 2)
         with self.assertRaises(CodecError):
-            self.codec.encode(b'x', self.stamp, 17, 17)
+            self.codec.encode(b'x', self.stamp, 129, 129)
 
 
 if __name__ == '__main__':

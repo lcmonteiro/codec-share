@@ -19,9 +19,13 @@ The module exposes a flat C interface, so any WebAssembly runtime can load it:
 | --- | --- |
 | `cs_stamp(kind, seed, out)` | stamp (256 densities) generated from a seed |
 | `cs_frame_size(size, needed)` | size of each coded frame |
-| `cs_encode(stamp, data, size, needed, total, out, cap)` | `data` split in `needed` frames, coded in `total >= needed` frames, each one merging all of them |
+| `cs_encode(stamp, data, size, needed, total, out, cap)` | `data` split in `needed` frames, coded in `total >= needed` frames (`needed` up to 128, `total` up to 255) |
 | `cs_decode(stamp, frames, frame, count, needed, out, cap)` | data back from any `needed` independent frames |
 | `cs_alloc(size)`, `cs_free(ptr)` | memory to pass data in and out |
+
+Up to 16 needed frames, every coded frame merges all the data frames. Above that it merges at
+least a quarter of them (and never less than 16), and a group of exactly `needed` frames can be
+dependent now and then (about 4 in 1000 with 100): take one or two more to decode.
 
 Encoded data carries its length and a checksum, so frames decoded with a different stamp
 fail instead of returning garbage.

@@ -16,6 +16,7 @@
 ///   Without the stamp used to encode, the frames do not decode (detected by the checksum).
 /// ===============================================================================================
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -45,7 +46,8 @@ constexpr uint32_t HEADER_SIZE = 3 * sizeof(uint32_t);
 constexpr uint32_t SEED_SIZE   = sizeof(uint32_t);
 constexpr uint32_t STAMP_SIZE  = 256 * 2;
 constexpr uint32_t MAX_FRAMES  = 255;
-constexpr uint32_t MAX_NEEDED   = 16;
+constexpr uint32_t MAX_NEEDED  = 128;
+constexpr uint32_t FULL_MERGE  = 16; // up to here every coded frame merges all data frames
 
 /// fnv-1a checksum
 uint32_t checksum(const uint8_t* data, uint32_t size) {
@@ -53,6 +55,12 @@ uint32_t checksum(const uint8_t* data, uint32_t size) {
     for (auto end = data + size; data != end; ++data)
         hash = (hash ^ *data) * 0x01000193;
     return hash;
+}
+
+/// data frames merged, at least, in each coded frame. Merging all of them takes too many tries
+/// when they are many, a quarter is quick to find and any frame still mixes a lot of the data
+uint32_t merges(uint32_t needed) {
+    return needed <= FULL_MERGE ? needed : std::max(FULL_MERGE, needed / 4);
 }
 
 /// data frame size, a multiple of the word size (the gf8 operations work in words)
@@ -141,11 +149,11 @@ int32_t cs_encode(
     it          = share::codec::helpers::copy(checksum(data, size), it);
     std::copy(data, data + size, it);
 
-    // split and code, every coded frame merges all data frames
+    // split and code
     auto encoder = share::codec::encoder<Vector>(needed, token);
     for (auto pos = buffer.begin(); pos != buffer.end(); pos += length)
         encoder.push(Vector(pos, pos + length));
-    for (auto& frame : encoder.pop(total, needed))
+    for (auto& frame : encoder.pop(total, merges(needed)))
         out = std::copy(frame.begin(), frame.end(), out);
     return frame_size;
 }

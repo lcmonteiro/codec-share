@@ -50,6 +50,13 @@ class SharesTest(unittest.TestCase):
         for group in combinations(shares, 2):
             self.assertEqual(join(group, stamp), DATA)
 
+    def test_many_needed_shares(self):
+        stamp = Stamp.random()
+        shares = split(DATA, stamp, total=153, needed=100)
+        self.assertEqual(join(shares[51:], stamp), DATA)
+        with self.assertRaises(NotEnoughShares):
+            join(shares[:99], stamp)
+
     def test_share_bytes(self):
         share = split(DATA, Stamp.random())[0]
         self.assertEqual(Share.parse(bytes(share)), share)
@@ -89,7 +96,7 @@ class SharesTest(unittest.TestCase):
             join([split(DATA, stamp, 2, 2)[0], split(DATA, stamp, 2, 2)[1]], stamp)
 
     def test_invalid_split(self):
-        for total, needed in [(2, 3), (3, 0), (20, 17)]:
+        for total, needed in [(2, 3), (3, 0), (200, 129)]:
             with self.assertRaises(Exception):
                 split(DATA, Stamp.random(), total, needed)
 
