@@ -42,7 +42,7 @@ class Codec:
     # stamp kinds
     SPARSE, STREAM, MESSAGE, FULL = range(4)
     # limits
-    MAX_NEEDED, MAX_TOTAL = 16, 255
+    MAX_NEEDED, MAX_TOTAL = 128, 255
 
     _ERRORS = {
         -1: (CodecError, 'invalid arguments'),
