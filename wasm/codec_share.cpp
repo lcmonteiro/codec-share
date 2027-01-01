@@ -55,9 +55,8 @@ constexpr uint32_t MAX_FRAMES  = 255;
 constexpr uint32_t MAX_NEEDED  = 128;
 constexpr uint32_t FULL_MERGE  = 16; // up to here every coded frame merges all data frames
 
-/// fnv-1a checksum
-uint32_t checksum(const uint8_t* data, uint32_t size) {
-    auto hash = uint32_t{0x811c9dc5};
+/// fnv-1a checksum, in one or more steps
+uint32_t checksum(const uint8_t* data, uint32_t size, uint32_t hash = 0x811c9dc5) {
     for (auto end = data + size; data != end; ++data)
         hash = (hash ^ *data) * 0x01000193;
     return hash;
@@ -95,17 +94,24 @@ class Encoder {
   public:
     Encoder(const uint8_t* data, uint32_t size, uint32_t needed, share::codec::token::shared::Stamp token)
       : needed_{needed}, frame_size_{data_frame_size(size, needed) + SEED_SIZE}, encoder_{needed, token} {
-        // header + data + padding
-        auto length = data_frame_size(size, needed);
-        auto buffer = Vector(size_t{length} * needed, 0);
-        auto it     = buffer.begin();
+        auto header = Vector(HEADER_SIZE);
+        auto it     = header.begin();
         it          = share::codec::helpers::copy(MAGIC, it);
         it          = share::codec::helpers::copy(size, it);
         it          = share::codec::helpers::copy(checksum(data, size), it);
-        std::copy(data, data + size, it);
-        // split
-        for (auto pos = buffer.begin(); pos != buffer.end(); pos += length)
-            encoder_.push(Vector(pos, pos + length));
+        // header + data + padding, straight in the frames
+        auto head = header.data(), head_end = head + header.size();
+        auto body = data, body_end = data + size;
+        for (auto i = uint32_t{0}; i < needed; ++i) {
+            auto frame = Vector(data_frame_size(size, needed), 0);
+            auto pos   = size_t{0};
+            for (; pos < frame.size() && head != head_end; ++pos)
+                frame[pos] = *head++;
+            auto count = std::min(frame.size() - pos, size_t(body_end - body));
+            std::copy(body, body + count, frame.begin() + pos);
+            body += count;
+            encoder_.push(std::move(frame));
+        }
     }
 
     uint32_t frame_size() const { return frame_size_; }
@@ -148,26 +154,43 @@ class Decoder {
     int32_t pop(uint8_t* out, uint32_t cap) {
         if (size() < needed_)
             return ERROR_SHARES;
-        // join
-        auto buffer = Vector();
-        for (auto i = size_t{0}; i < needed_; ++i)
-            buffer.insert(buffer.end(), decoder_.at(i).begin(), decoder_.at(i).end());
-        // verify
-        auto magic = uint32_t{}, size = uint32_t{}, check = uint32_t{};
-        if (buffer.size() < HEADER_SIZE)
+        // header
+        auto length = frame_size_ - SEED_SIZE;
+        auto total  = uint64_t{length} * needed_;
+        if (total < HEADER_SIZE)
             return ERROR_STAMP;
-        auto it = share::codec::helpers::copy(buffer.begin(), magic);
-        it      = share::codec::helpers::copy(it, size);
-        it      = share::codec::helpers::copy(it, check);
-        if (magic != MAGIC || size > buffer.size() - HEADER_SIZE || checksum(buffer.data() + HEADER_SIZE, size) != check)
+        auto header = Vector();
+        each(0, HEADER_SIZE, [&](auto part, auto count) { header.insert(header.end(), part, part + count); });
+        auto magic = uint32_t{}, size = uint32_t{}, check = uint32_t{};
+        auto it    = share::codec::helpers::copy(header.begin(), magic);
+        it         = share::codec::helpers::copy(it, size);
+        it         = share::codec::helpers::copy(it, check);
+        if (magic != MAGIC || size > total - HEADER_SIZE)
+            return ERROR_STAMP;
+        // verify
+        auto hash = checksum(nullptr, 0);
+        each(HEADER_SIZE, size, [&](auto part, auto count) { hash = checksum(part, count, hash); });
+        if (hash != check)
             return ERROR_STAMP;
         if (cap < size || (!out && size))
             return ERROR_BUFFER;
-        std::copy(it, it + size, out);
+        each(HEADER_SIZE, size, [&](auto part, auto count) { out = std::copy(part, part + count, out); });
         return int32_t(size);
     }
 
   private:
+    /// calls action(part, count) with the parts of the decoded frames in [from, from + size)
+    template <typename Action>
+    void each(uint32_t from, uint32_t size, Action action) {
+        auto length = frame_size_ - SEED_SIZE;
+        while (size) {
+            auto count = std::min(size, length - from % length);
+            action(decoder_.at(from / length).data() + from % length, count);
+            from += count;
+            size -= count;
+        }
+    }
+
     uint32_t needed_;
     uint32_t frame_size_;
     share::codec::decoder<Vector> decoder_;

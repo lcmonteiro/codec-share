@@ -170,6 +170,30 @@ class StepsTest(unittest.TestCase):
         with self.assertRaises(CodecError):
             decoder.push(self.encoder(b'x' * 100, 2).pop())
 
+    def test_one_call_functions(self):
+        # cs_encode and cs_decode, for the bindings that take all the frames at once
+        codec, data = self.codec, os.urandom(1000)
+        for needed, total in ((1, 1), (2, 3), (100, 153)):
+            size = codec._call('frame_size', len(data), needed)
+            with codec._buffer(self.stamp) as s, codec._buffer(data) as d, \
+                    codec._buffer(size * total) as out:
+                codec._check(codec._call(
+                    'encode', s.ptr, d.ptr, len(data), needed, total, out.ptr, size * total))
+                raw = out.read(size * total)
+                frames = [raw[i:i + size] for i in range(0, len(raw), size)]
+                self.assertEqual(codec.decode(frames, self.stamp, needed), data)
+                with codec._buffer(len(data)) as back:
+                    codec._check(codec._call(
+                        'decode', s.ptr, out.ptr, size, total, needed, back.ptr, len(data)))
+                    self.assertEqual(back.read(len(data)), data)
+
+    def test_memory_does_not_grow_with_the_frames(self):
+        codec = Codec(os.environ.get('CODEC_SHARE_WASM', WASM))
+        data, start = os.urandom(2_000_000), codec._memory.data_len(codec._store)
+        frames = codec.encode(data, self.stamp, 10, 60)     # 12 MB of frames
+        self.assertEqual(codec.decode(frames, self.stamp, 10), data)
+        self.assertLess(codec._memory.data_len(codec._store) - start, 3 * len(data))
+
     def test_memory_is_released(self):
         def use():
             encoder, decoder = self.encoder(bytes(200_000), 4), self.decoder(4)

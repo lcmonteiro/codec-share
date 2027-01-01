@@ -95,26 +95,17 @@ class Codec:
 
     def encode(self, data, stamp, needed, total):
         """codes data in total frames, any needed independent frames decode it"""
-        stamp = self._stamp(stamp)
-        frame = self._check(self._call('frame_size', len(data), needed))
-        size = frame * total
-        with self._buffer(stamp) as s, self._buffer(data) as d, self._buffer(size) as out:
-            frame = self._check(
-                self._call('encode', s.ptr, d.ptr, len(data), needed, total, out.ptr, size))
-            raw = out.read(size)
-        return [raw[i:i + frame] for i in range(0, size, frame)]
+        if not needed <= total <= self.MAX_TOTAL:
+            raise CodecError(f'needs needed <= total <= {self.MAX_TOTAL}')
+        return Encoder(data, stamp, needed, codec=self).pop_many(total)
 
     def decode(self, frames, stamp, needed):
         """data back from frames encoded with the same stamp"""
-        stamp = self._stamp(stamp)
-        frames = list(frames)
-        if not frames or len({len(f) for f in frames}) != 1:
-            raise CodecError('frames must have the same size')
-        data = b''.join(frames)
-        with self._buffer(stamp) as s, self._buffer(data) as d, self._buffer(len(data)) as out:
-            size = self._check(self._call(
-                'decode', s.ptr, d.ptr, len(frames[0]), len(frames), needed, out.ptr, len(data)))
-            return out.read(size)
+        decoder = Decoder(stamp, needed, codec=self)
+        for frame in frames:
+            if decoder.push(frame):
+                break
+        return decoder.pop()
 
     # -----------------------------------------------------------------------------------
     # helpers
@@ -155,15 +146,13 @@ class Encoder:
 
     def pop_many(self, total):
         """total new coded frames"""
-        size = self.frame_size
         frames = []
-        while len(frames) < total:
-            count = min(total - len(frames), Codec.MAX_TOTAL)
-            with self._codec._buffer(size * count) as out:
-                self._codec._check(
-                    self._codec._call('encoder_pop', self._ref, count, out.ptr, size * count))
-                raw = out.read(size * count)
-            frames += [raw[i:i + size] for i in range(0, len(raw), size)]
+        # one frame at a time in the wasm memory, no matter how many
+        with self._codec._buffer(self.frame_size) as out:
+            for _ in range(total):
+                self._codec._check(self._codec._call(
+                    'encoder_pop', self._ref, 1, out.ptr, self.frame_size))
+                frames.append(out.read(self.frame_size))
         return frames
 
     def __iter__(self):
