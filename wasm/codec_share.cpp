@@ -13,6 +13,12 @@
 ///              `total` frames
 ///   cs_decode  any `needed` independent coded frames + the same stamp -> data
 ///
+///   The same in steps, with an encoder and a decoder living in the module:
+///
+///   cs_encoder_new, cs_encoder_pop, cs_encoder_free    frames of the data, as many as wanted
+///   cs_decoder_new, cs_decoder_push, cs_decoder_pop,   frames one by one, until they are enough
+///   cs_decoder_size, cs_decoder_free
+///
 ///   Without the stamp used to encode, the frames do not decode (detected by the checksum).
 /// ===============================================================================================
 
@@ -49,9 +55,8 @@ constexpr uint32_t MAX_FRAMES  = 255;
 constexpr uint32_t MAX_NEEDED  = 128;
 constexpr uint32_t FULL_MERGE  = 16; // up to here every coded frame merges all data frames
 
-/// fnv-1a checksum
-uint32_t checksum(const uint8_t* data, uint32_t size) {
-    auto hash = uint32_t{0x811c9dc5};
+/// fnv-1a checksum, in one or more steps
+uint32_t checksum(const uint8_t* data, uint32_t size, uint32_t hash = 0x811c9dc5) {
     for (auto end = data + size; data != end; ++data)
         hash = (hash ^ *data) * 0x01000193;
     return hash;
@@ -83,6 +88,115 @@ share::codec::token::shared::Stamp load_stamp(const uint8_t* raw) {
         return nullptr;
     return std::make_shared<const share::codec::token::Stamp>(std::move(stamp));
 }
+
+/// data split in `needed` frames, ready to be coded
+class Encoder {
+  public:
+    Encoder(const uint8_t* data, uint32_t size, uint32_t needed, share::codec::token::shared::Stamp token)
+      : needed_{needed}, frame_size_{data_frame_size(size, needed) + SEED_SIZE}, encoder_{needed, token} {
+        auto header = Vector(HEADER_SIZE);
+        auto it     = header.begin();
+        it          = share::codec::helpers::copy(MAGIC, it);
+        it          = share::codec::helpers::copy(size, it);
+        it          = share::codec::helpers::copy(checksum(data, size), it);
+        // header + data + padding, straight in the frames
+        auto head = header.data(), head_end = head + header.size();
+        auto body = data, body_end = data + size;
+        for (auto i = uint32_t{0}; i < needed; ++i) {
+            auto frame = Vector(data_frame_size(size, needed), 0);
+            auto pos   = size_t{0};
+            for (; pos < frame.size() && head != head_end; ++pos)
+                frame[pos] = *head++;
+            auto count = std::min(frame.size() - pos, size_t(body_end - body));
+            std::copy(body, body + count, frame.begin() + pos);
+            body += count;
+            encoder_.push(std::move(frame));
+        }
+    }
+
+    uint32_t frame_size() const { return frame_size_; }
+
+    /// writes `total` new coded frames
+    int32_t pop(uint32_t total, uint8_t* out, uint32_t cap) {
+        if (uint64_t{cap} < uint64_t{total} * frame_size_ || !out)
+            return ERROR_BUFFER;
+        for (auto& frame : encoder_.pop(total, merges(needed_)))
+            out = std::copy(frame.begin(), frame.end(), out);
+        return int32_t(frame_size_);
+    }
+
+  private:
+    uint32_t needed_;
+    uint32_t frame_size_;
+    share::codec::encoder<Vector> encoder_;
+};
+
+/// coded frames, until `needed` of them are independent
+class Decoder {
+  public:
+    Decoder(uint32_t needed, uint32_t frame_size, share::codec::token::shared::Stamp token)
+      : needed_{needed}, frame_size_{frame_size}, decoder_{needed, token} {}
+
+    /// independent frames so far
+    uint32_t size() { return uint32_t(decoder_.size()); }
+
+    /// adds `total` coded frames, the ones after it is complete are not needed
+    void push(const uint8_t* data, uint32_t total) {
+        if (decoder_.full())
+            return;
+        auto coded = Container();
+        for (auto end = data + uint64_t{frame_size_} * total; data != end; data += frame_size_)
+            coded.push_back(Vector(data, data + frame_size_));
+        decoder_.push(std::move(coded));
+    }
+
+    /// writes the data, the decoder keeps it
+    int32_t pop(uint8_t* out, uint32_t cap) {
+        if (size() < needed_)
+            return ERROR_SHARES;
+        // header
+        auto length = frame_size_ - SEED_SIZE;
+        auto total  = uint64_t{length} * needed_;
+        if (total < HEADER_SIZE)
+            return ERROR_STAMP;
+        auto header = Vector();
+        each(0, HEADER_SIZE, [&](auto part, auto count) { header.insert(header.end(), part, part + count); });
+        auto magic = uint32_t{}, size = uint32_t{}, check = uint32_t{};
+        auto it    = share::codec::helpers::copy(header.begin(), magic);
+        it         = share::codec::helpers::copy(it, size);
+        it         = share::codec::helpers::copy(it, check);
+        if (magic != MAGIC || size > total - HEADER_SIZE)
+            return ERROR_STAMP;
+        // verify
+        auto hash = checksum(nullptr, 0);
+        each(HEADER_SIZE, size, [&](auto part, auto count) { hash = checksum(part, count, hash); });
+        if (hash != check)
+            return ERROR_STAMP;
+        if (cap < size || (!out && size))
+            return ERROR_BUFFER;
+        each(HEADER_SIZE, size, [&](auto part, auto count) { out = std::copy(part, part + count, out); });
+        return int32_t(size);
+    }
+
+  private:
+    /// calls action(part, count) with the parts of the decoded frames in [from, from + size)
+    template <typename Action>
+    void each(uint32_t from, uint32_t size, Action action) {
+        auto length = frame_size_ - SEED_SIZE;
+        while (size) {
+            auto count = std::min(size, length - from % length);
+            action(decoder_.at(from / length).data() + from % length, count);
+            from += count;
+            size -= count;
+        }
+    }
+
+    uint32_t needed_;
+    uint32_t frame_size_;
+    share::codec::decoder<Vector> decoder_;
+};
+
+bool valid_frame(uint32_t frame) { return frame > SEED_SIZE && (frame - SEED_SIZE) % sizeof(int) == 0; }
 } // namespace
 
 /// memory
@@ -134,28 +248,11 @@ int32_t cs_encode(
     auto frame_size = cs_frame_size(size, needed);
     if (frame_size < 0 || !stamp || (!data && size) || total < needed || total > MAX_FRAMES)
         return ERROR_ARGUMENT;
-    if (uint64_t{cap} < uint64_t{total} * uint32_t(frame_size) || !out)
-        return ERROR_BUFFER;
     auto token = load_stamp(stamp);
     if (!token)
         return ERROR_STAMP;
 
-    // header + data + padding
-    auto length = data_frame_size(size, needed);
-    auto buffer = Vector(size_t{length} * needed, 0);
-    auto it     = buffer.begin();
-    it          = share::codec::helpers::copy(MAGIC, it);
-    it          = share::codec::helpers::copy(size, it);
-    it          = share::codec::helpers::copy(checksum(data, size), it);
-    std::copy(data, data + size, it);
-
-    // split and code
-    auto encoder = share::codec::encoder<Vector>(needed, token);
-    for (auto pos = buffer.begin(); pos != buffer.end(); pos += length)
-        encoder.push(Vector(pos, pos + length));
-    for (auto& frame : encoder.pop(total, merges(needed)))
-        out = std::copy(frame.begin(), frame.end(), out);
-    return frame_size;
+    return Encoder(data, size, needed, std::move(token)).pop(total, out, cap);
 }
 
 /// decode coded frames
@@ -173,7 +270,7 @@ int32_t cs_decode(
   uint8_t* out, uint32_t cap) {
     if (!stamp || !data || needed == 0 || needed > MAX_NEEDED || total == 0 || total > MAX_FRAMES)
         return ERROR_ARGUMENT;
-    if (frame <= SEED_SIZE || (frame - SEED_SIZE) % sizeof(int))
+    if (!valid_frame(frame))
         return ERROR_ARGUMENT;
     if (total < needed)
         return ERROR_SHARES;
@@ -181,29 +278,79 @@ int32_t cs_decode(
     if (!token)
         return ERROR_STAMP;
 
-    // decode
-    auto coded = Container();
-    for (auto end = data + uint64_t{frame} * total; data != end; data += frame)
-        coded.push_back(Vector(data, data + frame));
-    auto decoder = share::codec::decoder<Vector>(needed, token);
-    decoder.push(std::move(coded));
-    if (decoder.size() < needed)
-        return ERROR_SHARES;
-
-    // join
-    auto buffer = Vector();
-    for (auto& part : decoder.pop())
-        buffer.insert(buffer.end(), part.begin(), part.end());
-
-    // verify
-    auto magic = uint32_t{}, size = uint32_t{}, check = uint32_t{};
-    auto it    = share::codec::helpers::copy(buffer.begin(), magic);
-    it         = share::codec::helpers::copy(it, size);
-    it         = share::codec::helpers::copy(it, check);
-    if (magic != MAGIC || size > buffer.size() - HEADER_SIZE || checksum(buffer.data() + HEADER_SIZE, size) != check)
-        return ERROR_STAMP;
-    if (cap < size || (!out && size))
-        return ERROR_BUFFER;
-    std::copy(it, it + size, out);
-    return int32_t(size);
+    auto decoder = Decoder(needed, frame, std::move(token));
+    decoder.push(data, total);
+    return decoder.pop(out, cap);
 }
+
+/// create an encoder
+/// @param stamp STAMP_SIZE bytes
+/// @param data  copied, it can be freed after
+/// @param size
+/// @param needed number of frames needed to decode (k)
+/// @return encoder, to free with cs_encoder_free, or error
+EXPORT(cs_encoder_new)
+int32_t cs_encoder_new(const uint8_t* stamp, const uint8_t* data, uint32_t size, uint32_t needed) {
+    if (cs_frame_size(size, needed) < 0 || !stamp || (!data && size))
+        return ERROR_ARGUMENT;
+    auto token = load_stamp(stamp);
+    if (!token)
+        return ERROR_STAMP;
+    return int32_t(reinterpret_cast<intptr_t>(new Encoder(data, size, needed, std::move(token))));
+}
+
+/// next coded frames, different on every call
+/// @param total number of frames (1 to 255), call again for more
+/// @param out   total * cs_frame_size(size, needed) bytes
+/// @param cap   out capacity
+/// @return frame size or error
+EXPORT(cs_encoder_pop)
+int32_t cs_encoder_pop(Encoder* encoder, uint32_t total, uint8_t* out, uint32_t cap) {
+    if (!encoder || total == 0 || total > MAX_FRAMES)
+        return ERROR_ARGUMENT;
+    return encoder->pop(total, out, cap);
+}
+
+EXPORT(cs_encoder_free) void cs_encoder_free(Encoder* encoder) { delete encoder; }
+
+/// create a decoder
+/// @param stamp STAMP_SIZE bytes
+/// @param needed number of frames needed to decode (k)
+/// @param frame coded frame size
+/// @return decoder, to free with cs_decoder_free, or error
+EXPORT(cs_decoder_new)
+int32_t cs_decoder_new(const uint8_t* stamp, uint32_t needed, uint32_t frame) {
+    if (!stamp || needed == 0 || needed > MAX_NEEDED || !valid_frame(frame))
+        return ERROR_ARGUMENT;
+    auto token = load_stamp(stamp);
+    if (!token)
+        return ERROR_STAMP;
+    return int32_t(reinterpret_cast<intptr_t>(new Decoder(needed, frame, std::move(token))));
+}
+
+/// add coded frames
+/// @param data  total * frame bytes
+/// @param total number of frames (1 to 255)
+/// @return independent frames so far, complete when it reaches needed, or error
+EXPORT(cs_decoder_push)
+int32_t cs_decoder_push(Decoder* decoder, const uint8_t* data, uint32_t total) {
+    if (!decoder || !data || total == 0 || total > MAX_FRAMES)
+        return ERROR_ARGUMENT;
+    decoder->push(data, total);
+    return int32_t(decoder->size());
+}
+
+/// @return independent frames so far
+EXPORT(cs_decoder_size) int32_t cs_decoder_size(Decoder* decoder) {
+    return decoder ? int32_t(decoder->size()) : ERROR_ARGUMENT;
+}
+
+/// decoded data
+/// @param out
+/// @param cap   out capacity, needed * frame is always enough
+/// @return data size or error
+EXPORT(cs_decoder_pop) int32_t cs_decoder_pop(Decoder* decoder, uint8_t* out, uint32_t cap) {
+    return decoder ? decoder->pop(out, cap) : ERROR_ARGUMENT;
+}
+
+EXPORT(cs_decoder_free) void cs_decoder_free(Decoder* decoder) { delete decoder; }

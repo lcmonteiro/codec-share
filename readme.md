@@ -21,6 +21,13 @@ The module exposes a flat C interface, so any WebAssembly runtime can load it:
 | `cs_frame_size(size, needed)` | size of each coded frame |
 | `cs_encode(stamp, data, size, needed, total, out, cap)` | `data` split in `needed` frames, coded in `total >= needed` frames (`needed` up to 128, `total` up to 255) |
 | `cs_decode(stamp, frames, frame, count, needed, out, cap)` | data back from any `needed` independent frames |
+| `cs_encoder_new(stamp, data, size, needed)` | encoder of `data`, or an error (negative) |
+| `cs_encoder_pop(encoder, total, out, cap)` | `total` new frames (up to 255), as many times as wanted |
+| `cs_decoder_new(stamp, needed, frame)` | decoder of frames with `frame` bytes, or an error (negative) |
+| `cs_decoder_push(decoder, frames, total)` | adds frames, returns how many are independent: complete at `needed` |
+| `cs_decoder_size(decoder)` | independent frames so far |
+| `cs_decoder_pop(decoder, out, cap)` | the data, once complete |
+| `cs_encoder_free(encoder)`, `cs_decoder_free(decoder)` | release them |
 | `cs_alloc(size)`, `cs_free(ptr)` | memory to pass data in and out |
 
 Up to 16 needed frames, every coded frame merges all the data frames. Above that it merges at
@@ -57,8 +64,22 @@ data   = join(load(['config.yml']), stamp)       # a folder stands for its share
 edit(['config.yml'], stamp)                      # edit in place, see below
 ```
 
+The same frame by frame, when they come one at a time or their number is not known before:
+
+```python
+from codec_share import Encoder, Decoder
+
+encoder = Encoder(data, stamp, needed=100)
+decoder = Decoder(stamp, needed=100)
+while not decoder.push(encoder.pop()):           # each pop is a new frame
+    pass
+data    = decoder.pop()
+```
+
 | name | what it is |
 | --- | --- |
+| `Encoder` | coded frames of some data, without end: `pop`, `pop_many`, or iterate |
+| `Decoder` | `push` frames until it returns `True`, then `pop` the data; `len` is the progress |
 | `Stamp` | the secret shaping the coding: `from_pin`, `random`, `load`, `save` |
 | `Share` | one share: `needed`, `total`, `index`, `split_id`, `frame`; `parse`, `load`, `save` |
 | `split`, `join` | data to shares, shares to data |

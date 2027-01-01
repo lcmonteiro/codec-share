@@ -13,13 +13,13 @@
 #
 #   the codec-share command (cli) does the same from a shell
 # =======================================================================================
-from .codec import Codec, CodecError, NotEnoughShares, WrongStamp
+from .codec import Codec, CodecError, Decoder, Encoder, NotEnoughShares, WrongStamp
 from .edit import edit
 from .shares import InvalidShare, Share, expand, join, load, save, split, split_file
 from .stamp import Stamp
 
 __all__ = [
-    'Codec', 'Stamp', 'Share',
+    'Codec', 'Encoder', 'Decoder', 'Stamp', 'Share',
     'split', 'join', 'split_file', 'save', 'load', 'expand', 'edit',
     'CodecError', 'NotEnoughShares', 'WrongStamp', 'InvalidShare',
 ]
